@@ -26,6 +26,7 @@ from decimal import Decimal
 from datetime import datetime
 from functools import lru_cache
 from typing import Any
+from typing import Callable
 from typing import Dict
 from typing import List
 from typing import Union
@@ -147,6 +148,7 @@ METRICS_PORT = int(os.environ.get("METRICS_PORT", "9332"))
 TIMEOUT = int(os.environ.get("TIMEOUT", 30))
 RATE_LIMIT_SECONDS = int(os.environ.get("RATE_LIMIT", 5))
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
+DISABLED_RPCS = {r.strip() for r in os.environ.get("DISABLED_RPCS", "").split(",") if r.strip()}
 
 
 RETRY_EXCEPTIONS = (InWarmupError, ConnectionError, socket.timeout)
@@ -294,40 +296,88 @@ def do_hashps_gauge(num_blocks: int) -> None:
         gauge.set(hps)
 
 
-def refresh_metrics() -> None:
-    uptime = int(bitcoinrpc("uptime"))
+def refresh_uptime() -> None:
+    BITCOIN_UPTIME.set(int(bitcoinrpc("uptime")))
+
+
+def refresh_meminfo() -> None:
     meminfo = bitcoinrpc("getmemoryinfo", "stats")["locked"]
+    BITCOIN_MEMINFO_USED.set(meminfo["used"])
+    BITCOIN_MEMINFO_FREE.set(meminfo["free"])
+    BITCOIN_MEMINFO_TOTAL.set(meminfo["total"])
+    BITCOIN_MEMINFO_LOCKED.set(meminfo["locked"])
+    BITCOIN_MEMINFO_CHUNKS_USED.set(meminfo["chunks_used"])
+    BITCOIN_MEMINFO_CHUNKS_FREE.set(meminfo["chunks_free"])
+
+
+def refresh_blockchaininfo() -> None:
     blockchaininfo = bitcoinrpc("getblockchaininfo")
-    networkinfo = bitcoinrpc("getnetworkinfo")
-    chaintips = len(bitcoinrpc("getchaintips"))
-    mempool = bitcoinrpc("getmempoolinfo")
-    nettotals = bitcoinrpc("getnettotals")
-    rpcinfo = bitcoinrpc("getrpcinfo")
-    txstats = bitcoinrpc("getchaintxstats")
-    latest_blockstats = getblockstats(str(blockchaininfo["bestblockhash"]))
-
-    banned = bitcoinrpc("listbanned")
-
-    BITCOIN_UPTIME.set(uptime)
     BITCOIN_BLOCKS.set(blockchaininfo["blocks"])
+    BITCOIN_DIFFICULTY.set(blockchaininfo["difficulty"])
+    BITCOIN_SIZE_ON_DISK.set(blockchaininfo["size_on_disk"])
+    BITCOIN_VERIFICATION_PROGRESS.set(blockchaininfo["verificationprogress"])
+
+    # getblockstats needs the best block hash, so it is fetched as part of this refresh.
+    if "getblockstats" in DISABLED_RPCS:
+        return
+    latest_blockstats = getblockstats(str(blockchaininfo["bestblockhash"]))
+    if latest_blockstats is not None:
+        BITCOIN_LATEST_BLOCK_SIZE.set(latest_blockstats["total_size"])
+        BITCOIN_LATEST_BLOCK_TXS.set(latest_blockstats["txs"])
+        BITCOIN_LATEST_BLOCK_HEIGHT.set(latest_blockstats["height"])
+        BITCOIN_LATEST_BLOCK_WEIGHT.set(latest_blockstats["total_weight"])
+        BITCOIN_LATEST_BLOCK_INPUTS.set(latest_blockstats["ins"])
+        BITCOIN_LATEST_BLOCK_OUTPUTS.set(latest_blockstats["outs"])
+        BITCOIN_LATEST_BLOCK_VALUE.set(latest_blockstats["total_out"] / SATS_PER_COIN)
+        BITCOIN_LATEST_BLOCK_FEE.set(latest_blockstats["totalfee"] / SATS_PER_COIN)
+
+
+def refresh_networkinfo() -> None:
+    networkinfo = bitcoinrpc("getnetworkinfo")
     BITCOIN_PEERS.set(networkinfo["connections"])
     if "connections_in" in networkinfo:
         BITCOIN_CONN_IN.set(networkinfo["connections_in"])
     if "connections_out" in networkinfo:
         BITCOIN_CONN_OUT.set(networkinfo["connections_out"])
-    BITCOIN_DIFFICULTY.set(blockchaininfo["difficulty"])
-
     BITCOIN_SERVER_VERSION.set(networkinfo["version"])
     BITCOIN_PROTOCOL_VERSION.set(networkinfo["protocolversion"])
-    BITCOIN_SIZE_ON_DISK.set(blockchaininfo["size_on_disk"])
-    BITCOIN_VERIFICATION_PROGRESS.set(blockchaininfo["verificationprogress"])
+    if networkinfo["warnings"]:
+        BITCOIN_WARNINGS.inc()
 
-    for smartfee in SMART_FEES:
-        do_smartfee(smartfee)
 
-    for hashps_block in HASHPS_BLOCKS:
-        do_hashps_gauge(hashps_block)
+def refresh_chaintips() -> None:
+    BITCOIN_NUM_CHAINTIPS.set(len(bitcoinrpc("getchaintips")))
 
+
+def refresh_mempoolinfo() -> None:
+    mempool = bitcoinrpc("getmempoolinfo")
+    BITCOIN_MEMPOOL_BYTES.set(mempool["bytes"])
+    BITCOIN_MEMPOOL_SIZE.set(mempool["size"])
+    BITCOIN_MEMPOOL_USAGE.set(mempool["usage"])
+    if "mempoolminfee" in mempool:
+        BITCOIN_MEMPOOL_MINFEE.set(mempool["mempoolminfee"])
+    if "unbroadcastcount" in mempool:
+        BITCOIN_MEMPOOL_UNBROADCAST.set(mempool["unbroadcastcount"])
+
+
+def refresh_nettotals() -> None:
+    nettotals = bitcoinrpc("getnettotals")
+    BITCOIN_TOTAL_BYTES_RECV.set(nettotals["totalbytesrecv"])
+    BITCOIN_TOTAL_BYTES_SENT.set(nettotals["totalbytessent"])
+
+
+def refresh_rpcinfo() -> None:
+    rpcinfo = bitcoinrpc("getrpcinfo")
+    # Subtract one because we don't want to count the "getrpcinfo" call itself
+    BITCOIN_RPC_ACTIVE.set(len(rpcinfo["active_commands"]) - 1)
+
+
+def refresh_txstats() -> None:
+    BITCOIN_TXCOUNT.set(bitcoinrpc("getchaintxstats")["txcount"])
+
+
+def refresh_banned() -> None:
+    banned = bitcoinrpc("listbanned")
     BITCOIN_BANNED_PEERS.set(len(banned))
     if BAN_ADDRESS_METRICS:
         for ban in banned:
@@ -340,42 +390,46 @@ def refresh_metrics() -> None:
                     address=ban["address"], reason=ban.get("ban_reason", "manually added")
                 ).set(ban["banned_until"])
 
-    if networkinfo["warnings"]:
-        BITCOIN_WARNINGS.inc()
 
-    BITCOIN_TXCOUNT.set(txstats["txcount"])
+def refresh_smartfees() -> None:
+    for smartfee in SMART_FEES:
+        do_smartfee(smartfee)
 
-    BITCOIN_NUM_CHAINTIPS.set(chaintips)
 
-    BITCOIN_MEMINFO_USED.set(meminfo["used"])
-    BITCOIN_MEMINFO_FREE.set(meminfo["free"])
-    BITCOIN_MEMINFO_TOTAL.set(meminfo["total"])
-    BITCOIN_MEMINFO_LOCKED.set(meminfo["locked"])
-    BITCOIN_MEMINFO_CHUNKS_USED.set(meminfo["chunks_used"])
-    BITCOIN_MEMINFO_CHUNKS_FREE.set(meminfo["chunks_free"])
+def refresh_hashps() -> None:
+    for hashps_block in HASHPS_BLOCKS:
+        do_hashps_gauge(hashps_block)
 
-    BITCOIN_MEMPOOL_BYTES.set(mempool["bytes"])
-    BITCOIN_MEMPOOL_SIZE.set(mempool["size"])
-    BITCOIN_MEMPOOL_USAGE.set(mempool["usage"])
-    BITCOIN_MEMPOOL_MINFEE.set(mempool["mempoolminfee"])
-    if "unbroadcastcount" in mempool:
-        BITCOIN_MEMPOOL_UNBROADCAST.set(mempool["unbroadcastcount"])
 
-    BITCOIN_TOTAL_BYTES_RECV.set(nettotals["totalbytesrecv"])
-    BITCOIN_TOTAL_BYTES_SENT.set(nettotals["totalbytessent"])
+# Keyed by the RPC method each function calls, as used in DISABLED_RPCS.
+REFRESH_FUNCTIONS: Dict[str, Callable[[], None]] = {
+    "uptime": refresh_uptime,
+    "getmemoryinfo": refresh_meminfo,
+    "getblockchaininfo": refresh_blockchaininfo,
+    "getnetworkinfo": refresh_networkinfo,
+    "getchaintips": refresh_chaintips,
+    "getmempoolinfo": refresh_mempoolinfo,
+    "getnettotals": refresh_nettotals,
+    "getrpcinfo": refresh_rpcinfo,
+    "getchaintxstats": refresh_txstats,
+    "listbanned": refresh_banned,
+    "estimatesmartfee": refresh_smartfees,
+    "getnetworkhashps": refresh_hashps,
+}
+KNOWN_RPCS = set(REFRESH_FUNCTIONS) | {"getblockstats"}
 
-    if latest_blockstats is not None:
-        BITCOIN_LATEST_BLOCK_SIZE.set(latest_blockstats["total_size"])
-        BITCOIN_LATEST_BLOCK_TXS.set(latest_blockstats["txs"])
-        BITCOIN_LATEST_BLOCK_HEIGHT.set(latest_blockstats["height"])
-        BITCOIN_LATEST_BLOCK_WEIGHT.set(latest_blockstats["total_weight"])
-        BITCOIN_LATEST_BLOCK_INPUTS.set(latest_blockstats["ins"])
-        BITCOIN_LATEST_BLOCK_OUTPUTS.set(latest_blockstats["outs"])
-        BITCOIN_LATEST_BLOCK_VALUE.set(latest_blockstats["total_out"] / SATS_PER_COIN)
-        BITCOIN_LATEST_BLOCK_FEE.set(latest_blockstats["totalfee"] / SATS_PER_COIN)
 
-    # Subtract one because we don't want to count the "getrpcinfo" call itself
-    BITCOIN_RPC_ACTIVE.set(len(rpcinfo["active_commands"]) - 1)
+def refresh_metrics() -> None:
+    for rpc, refresh in REFRESH_FUNCTIONS.items():
+        if rpc in DISABLED_RPCS:
+            continue
+        # An RPC error is specific to one method (e.g. not supported by this node), so the other
+        # metrics are still refreshed. Retry and connection errors propagate to the caller.
+        try:
+            refresh()
+        except JSONRPCError as e:
+            logger.exception("RPC error refreshing %s", rpc)
+            exception_count(e)
 
 
 def signal_handler(signum, frame) -> None:
@@ -398,6 +452,10 @@ def main():
     )
     logging.Formatter.converter = time.gmtime
     logger.setLevel(LOG_LEVEL)
+
+    unknown_rpcs = DISABLED_RPCS - KNOWN_RPCS
+    if unknown_rpcs:
+        logger.warning("Ignoring unknown DISABLED_RPCS: %s", ", ".join(sorted(unknown_rpcs)))
 
     # Handle signals gracefully.
     signal.signal(signal.SIGTERM, signal_handler)

@@ -27,6 +27,20 @@ docker run \
     jvstein/bitcoin-prometheus-exporter:v0.9.0
 ```
 
+## Skipping RPC calls
+On nodes that don't support some RPC calls (e.g. Bitcoin forks and altcoins), the exporter keeps logging errors for
+those calls. The other metrics are still exported. To skip the unsupported calls, set `DISABLED_RPCS` to a
+comma-separated list of RPC names:
+
+```
+-e DISABLED_RPCS=getrpcinfo,getblockstats
+```
+
+Supported names: `uptime`, `getmemoryinfo`, `getblockchaininfo`, `getblockstats`, `getnetworkinfo`, `getchaintips`,
+`getmempoolinfo`, `getnettotals`, `getrpcinfo`, `getchaintxstats`, `listbanned`, `estimatesmartfee`,
+`getnetworkhashps`.
+`getblockstats` is also skipped when `getblockchaininfo` is disabled.
+
 ## Basic Testing
 There's a [`docker-compose.yml`](docker-compose.yml) file in the repository that references a test bitcoin node. To
 test changes to the exporter in docker, run the following commands.
