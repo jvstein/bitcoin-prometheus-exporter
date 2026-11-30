@@ -3,6 +3,15 @@ Changes to the project.
 
 ## [Unreleased]
 
+### Changed
+- An RPC call that returns an error no longer prevents the remaining metrics from being refreshed. Errors are
+  logged and counted in `bitcoin_exporter_errors` per call. This improves support for nodes that don't implement
+  every RPC used by the exporter, such as some Bitcoin forks and altcoins.
+- `bitcoin_mempool_minfee` is only set when the node reports `mempoolminfee`.
+
+### Added
+- `DISABLED_RPCS` environment variable to skip RPC calls, e.g. `DISABLED_RPCS=getrpcinfo,getblockstats`.
+
 ### Fixed
 - Fix log level used for exception ([#42][issue-42])
 
